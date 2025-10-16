@@ -1,0 +1,393 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Streamlit Price Compare App
+- 過去ファイル と 最新ファイル（CSV or Excel）をアップロード
+- 列名は日本語/英語/表記ゆれに対応（画像の項目も対応）
+- SKU照合: JAN > MFR品番 > 仕入先SKU > タイトル
+- 出力: Excel(4シート) + JSONサマリー を即ダウンロード
+"""
+
+import io
+import json
+from datetime import datetime
+
+import numpy as np
+import pandas as pd
+import streamlit as st
+
+# =========================
+# 列名マッピング
+# =========================
+RENAME_MAP = {
+    # サプライヤー
+    "サプライヤー名": "supplier",
+    "supplier name": "supplier",
+    "supplier": "supplier",
+
+    # 仕入先SKU/Catalog
+    "sku": "sku_internal",
+    "supplier sku / catalog #": "sku_internal",
+    "supplier sku/catalog #": "sku_internal",
+    "supplier sku": "sku_internal",
+    "catalog #": "sku_internal",
+
+    # メーカー
+    "メーカー名": "manufacturer",
+    "mfgr name": "manufacturer",
+    "manufacturer": "manufacturer",
+
+    # メーカー品番
+    "メーカー品番": "mfr_part",
+    "mfgr part #": "mfr_part",
+    "mfr part #": "mfr_part",
+    "mfr part": "mfr_part",
+
+    # 入数・単位
+    "入数単位": "product_size",
+    "product size": "product_size",
+    "入数": "uom",
+    "uom": "uom",
+
+    # タイトル/説明
+    "商品名": "title",
+    "product description/title": "title",
+    "product description / title": "title",
+    "product description": "title",
+    "title": "title",
+
+    # 数量
+    "購入数量": "quantity",
+    "requested quantity": "quantity",
+    "qty": "quantity",
+    "quantity": "quantity",
+
+    # 税抜単価
+    "税抜き単価": "unit_price_ex_tax",
+    "price": "unit_price_ex_tax",
+    "unit price": "unit_price_ex_tax",
+
+    # 注文日（画像の綴りゆれも吸収）
+    "注文日": "acquired_at",
+    "order date": "acquired_at",
+    "ordar date": "acquired_at",
+
+    # 任意
+    "jan": "jan",
+    "janコード": "jan",
+    "currency": "currency",
+    "通貨": "currency",
+    "送料": "shipping_fee",
+    "shipping fee": "shipping_fee",
+    "納期（日）": "lead_time_days",
+    "lead time days": "lead_time_days",
+    "カテゴリ": "category",
+    "category": "category",
+    "id": "row_id",
+}
+
+STD_COLS = [
+    "row_id",
+    "supplier",
+    "sku_internal",
+    "manufacturer",
+    "mfr_part",
+    "product_size",
+    "uom",
+    "title",
+    "quantity",
+    "unit_price_ex_tax",
+    "acquired_at",
+    # optional
+    "jan",
+    "currency",
+    "shipping_fee",
+    "lead_time_days",
+    "category",
+]
+
+# =========================
+# ユーティリティ
+# =========================
+def _norm_text(s) -> str:
+    if pd.isna(s):
+        return ""
+    s = str(s).strip().lower()
+    for ch in [" ", "-", "_", "/", "\\", "　"]:
+        s = s.replace(ch, "")
+    return s
+
+def _title_key(s) -> str:
+    if pd.isna(s):
+        return ""
+    return str(s).strip().lower()
+
+def _money(x):
+    try:
+        return float(x)
+    except Exception:
+        return np.nan
+
+def read_any(file) -> pd.DataFrame:
+    name = file.name.lower()
+    if name.endswith(".csv"):
+        return pd.read_csv(file)
+    elif name.endswith(".xlsx") or name.endswith(".xls"):
+        return pd.read_excel(file)
+    else:
+        raise ValueError("対応拡張子は .csv / .xlsx / .xls です")
+
+def normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
+    # マッピング（大文字小文字を無視）
+    low = {c: c.lower().strip() for c in df.columns}
+    rename = {}
+    for original, lower in low.items():
+        if lower in RENAME_MAP:
+            rename[original] = RENAME_MAP[lower]
+        else:
+            if lower in RENAME_MAP.values():
+                rename[original] = lower
+    df = df.rename(columns=rename)
+
+    # 欠損カラムを補う
+    for c in STD_COLS:
+        if c not in df.columns:
+            df[c] = None
+
+    # 型・正規化
+    df["unit_price_ex_tax"] = df["unit_price_ex_tax"].apply(_money)
+    df["shipping_fee"] = df["shipping_fee"].apply(_money).fillna(0.0)
+    df["lead_time_days"] = pd.to_numeric(df["lead_time_days"], errors="coerce")
+    df["quantity"] = pd.to_numeric(df["quantity"], errors="coerce").fillna(1).astype(int)
+
+    df["jan_norm"]   = df["jan"].apply(_norm_text)
+    df["mfr_norm"]   = df["mfr_part"].apply(_norm_text)
+    df["sku_norm"]   = df["sku_internal"].apply(_norm_text)
+    df["title_norm"] = df["title"].apply(_title_key)
+
+    # 実質単価（税抜単価 + 送料/数量）
+    df["effective_unit_cost"] = df["unit_price_ex_tax"] + (df["shipping_fee"] / df["quantity"].replace(0, 1))
+    return df
+
+def assign_key_type(row):
+    # 優先度: JAN > MFR > SKU > TITLE
+    if row["jan_norm"]:
+        return ("JAN", row["jan_norm"])
+    if row["mfr_norm"]:
+        return ("MFR", row["mfr_norm"])
+    if row["sku_norm"]:
+        return ("SKU", row["sku_norm"])
+    return ("TITLE", row["title_norm"])
+
+def best_by_sku(df: pd.DataFrame) -> pd.DataFrame:
+    keys = df.apply(assign_key_type, axis=1)
+    df = df.copy()
+    df[["key_type", "key_val"]] = pd.DataFrame(keys.tolist(), index=df.index)
+    
+    # NaNを除外してからgroupby
+    df_valid = df[df["effective_unit_cost"].notna()].copy()
+    if len(df_valid) == 0:
+        return pd.DataFrame(columns=["key_type","key_val","title","supplier","effective_unit_cost",
+                     "unit_price_ex_tax","shipping_fee","lead_time_days","currency","category"])
+    
+    idx = df_valid.groupby(["key_type", "key_val"])["effective_unit_cost"].idxmin()
+    return (
+        df_valid.loc[idx, ["key_type","key_val","title","supplier","effective_unit_cost",
+                     "unit_price_ex_tax","shipping_fee","lead_time_days","currency","category"]]
+          .reset_index(drop=True)
+    )
+
+def compare(past: pd.DataFrame, curr: pd.DataFrame):
+    # キー割当て
+    past = past.copy()
+    curr = curr.copy()
+    past[["key_type","key_val"]] = pd.DataFrame(past.apply(assign_key_type, axis=1).tolist(), index=past.index)
+    curr[["key_type","key_val"]] = pd.DataFrame(curr.apply(assign_key_type, axis=1).tolist(), index=curr.index)
+
+    # SKUごとの最安
+    best_past = best_by_sku(past).rename(columns={
+        "supplier":"best_supplier_past",
+        "effective_unit_cost":"best_price_past",
+        "unit_price_ex_tax":"best_unit_past",
+        "shipping_fee":"shipping_past",
+        "lead_time_days":"lead_past",
+        "currency":"currency_past",
+        "category":"category_past",
+        "title":"title_sample_past",
+    })
+    best_curr = best_by_sku(curr).rename(columns={
+        "supplier":"best_supplier_curr",
+        "effective_unit_cost":"best_price_curr",
+        "unit_price_ex_tax":"best_unit_curr",
+        "shipping_fee":"shipping_curr",
+        "lead_time_days":"lead_curr",
+        "currency":"currency_curr",
+        "category":"category_curr",
+        "title":"title_sample_curr",
+    })
+
+    # 過去×現在を外部結合
+    merged = pd.merge(best_past, best_curr, on=["key_type","key_val"], how="outer")
+
+    # 表示用フィールド
+    merged["title"] = merged.apply(
+        lambda r: r.get("title_sample_curr") if pd.notna(r.get("title_sample_curr")) and str(r.get("title_sample_curr", "")).strip()
+        else r.get("title_sample_past"), axis=1
+    )
+    merged["category"] = merged.apply(
+        lambda r: r.get("category_curr") if pd.notna(r.get("category_curr")) and str(r.get("category_curr", "")).strip()
+        else r.get("category_past"), axis=1
+    )
+    merged["currency"] = merged.apply(
+        lambda r: r.get("currency_curr") if pd.notna(r.get("currency_curr")) and str(r.get("currency_curr", "")).strip()
+        else r.get("currency_past"), axis=1
+    )
+
+    # 差分
+    merged["delta_abs"] = merged["best_price_curr"] - merged["best_price_past"]
+    merged["delta_pct"] = (merged["delta_abs"] / merged["best_price_past"]) * 100.0
+    merged["supplier_changed"] = (merged["best_supplier_past"] != merged["best_supplier_curr"])
+
+    # サマリ
+    total_past = float(merged["best_price_past"].sum(skipna=True))
+    total_curr = float(merged["best_price_curr"].sum(skipna=True))
+    savings = total_past - total_curr
+    savings_pct = float(savings / total_past * 100.0) if total_past else 0.0
+    supplier_changes = int(merged["supplier_changed"].sum())
+
+    # サプライヤ別（現在）
+    supp_curr = (
+        best_curr.groupby("best_supplier_curr", dropna=False)
+        .agg(total_cost=("best_price_curr","sum"),
+             avg_unit=("best_unit_curr","mean"),
+             count=("best_price_curr","count"))
+        .reset_index().rename(columns={"best_supplier_curr":"supplier"})
+    )
+
+    # カテゴリ別（現在）
+    cat_curr = (
+        merged.groupby("category", dropna=False)
+        .agg(total_cost=("best_price_curr","sum"),
+             avg_price=("best_price_curr","mean"),
+             items=("best_price_curr","count"))
+        .reset_index()
+    )
+
+    return merged, supp_curr, cat_curr, {
+        "total_past": total_past,
+        "total_current": total_curr,
+        "savings": savings,
+        "savings_pct": savings_pct,
+        "supplier_changes": supplier_changes,
+    }
+
+def to_excel_bytes(merged, supp_curr, cat_curr, summary):
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as w:
+        # 00_Dashboard
+        dash = pd.DataFrame({
+            "metric": [
+                "Total (Past)", "Total (Current)", "Savings", "Savings %",
+                "Item Count (Past)", "Item Count (Current)", "Supplier Changes",
+            ],
+            "value": [
+                summary["total_past"], summary["total_current"], summary["savings"], summary["savings_pct"],
+                merged["best_price_past"].notna().sum(), merged["best_price_curr"].notna().sum(),
+                summary["supplier_changes"],
+            ],
+        })
+        dash.to_excel(w, sheet_name="00_Dashboard", index=False)
+
+        cols = [
+            "key_type","key_val","title","category","currency",
+            "best_supplier_past","best_price_past","best_unit_past","shipping_past","lead_past",
+            "best_supplier_curr","best_price_curr","best_unit_curr","shipping_curr","lead_curr",
+            "delta_abs","delta_pct","supplier_changed",
+        ]
+        merged[cols].sort_values(["category","title"], na_position='last').to_excel(w, sheet_name="01_Comparison", index=False)
+        supp_curr.sort_values("total_cost", na_position='last').to_excel(w, sheet_name="02_Supplier_Current", index=False)
+        cat_curr.sort_values("total_cost", na_position='last').to_excel(w, sheet_name="03_Category_Current", index=False)
+    output.seek(0)
+    return output
+
+def make_summary_json(merged, summary_dict):
+    # NaNを除外してからソート
+    valid_merged = merged[merged["delta_abs"].notna()].copy()
+    
+    if len(valid_merged) > 0:
+        top_inc = valid_merged.nlargest(5, "delta_abs", keep="all")[["title","delta_abs"]].fillna("")
+        top_dec = valid_merged.nsmallest(5, "delta_abs", keep="all")[["title","delta_abs"]].fillna("")
+    else:
+        top_inc = pd.DataFrame(columns=["title","delta_abs"])
+        top_dec = pd.DataFrame(columns=["title","delta_abs"])
+    
+    payload = {
+        "generated_at": datetime.utcnow().isoformat(),
+        **summary_dict,
+        "top_increase_items": top_inc.to_dict(orient="records"),
+        "top_decrease_items": top_dec.to_dict(orient="records"),
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+
+# =========================
+# Streamlit UI
+# =========================
+st.set_page_config(page_title="Price Compare App", page_icon="💹", layout="wide")
+st.title("💹 Price Compare App（過去 × 現在）")
+
+with st.sidebar:
+    st.markdown("### 入力ファイル（CSV / XLSX）")
+    past_file = st.file_uploader("過去ファイル", type=["csv","xlsx","xls"], key="past")
+    curr_file = st.file_uploader("最新ファイル", type=["csv","xlsx","xls"], key="current")
+    st.markdown("---")
+    st.markdown("**照合キー優先度**: `JAN > メーカー品番 > 仕入先SKU > タイトル`")
+    st.caption("※ 税抜単価 + 送料/数量 を実質単価として比較します。")
+    run = st.button("比較を実行")
+
+if run:
+    if not past_file or not curr_file:
+        st.error("過去ファイルと最新ファイルを両方アップロードしてください。")
+        st.stop()
+
+    try:
+        past = normalize_columns(read_any(past_file))
+        curr = normalize_columns(read_any(curr_file))
+    except Exception as e:
+        st.error(f"読み込みエラー: {e}")
+        st.stop()
+
+    merged, supp_curr, cat_curr, summary = compare(past, curr)
+
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("Total (Past)", f"{summary['total_past']:.0f}")
+    col2.metric("Total (Current)", f"{summary['total_current']:.0f}")
+    col3.metric("Savings", f"{summary['savings']:.0f}")
+    col4.metric("Savings %", f"{summary['savings_pct']:.2f}%")
+
+    st.markdown("### ① 比較一覧（上位100行プレビュー）")
+    st.dataframe(merged.head(100))
+
+    st.markdown("### ② サプライヤ別（現在）")
+    st.dataframe(supp_curr)
+
+    st.markdown("### ③ カテゴリ別（現在）")
+    st.dataframe(cat_curr)
+
+    # ダウンロード
+    xlsx_bytes = to_excel_bytes(merged, supp_curr, cat_curr, summary)
+    json_bytes = make_summary_json(merged, summary)
+
+    st.download_button(
+        "📥 Excelレポート（4シート）をダウンロード",
+        data=xlsx_bytes,
+        file_name="price_compare_report.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+    st.download_button(
+        "📥 JSONサマリー（AI連携用）をダウンロード",
+        data=json_bytes,
+        file_name="price_compare_summary.json",
+        mime="application/json",
+    )
+else:
+    st.info("左のサイドバーからファイルを選び、「比較を実行」を押してください。")
